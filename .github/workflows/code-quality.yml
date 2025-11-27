@@ -1,0 +1,253 @@
+name: Code Quality
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  code-quality:
+    name: Code Quality Checks
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: Install dependencies
+      run: |
+        go mod download
+        go mod tidy
+
+    - name: Check go.mod consistency
+      run: |
+        if [ -n "$(git status --porcelain go.mod go.sum)" ]; then
+          echo "go.mod or go.sum is not up to date"
+          git diff go.mod go.sum
+          exit 1
+        fi
+
+    - name: Run go fmt
+      run: |
+        if [ "$(gofmt -s -l . | wc -l)" -gt 0 ]; then
+          echo "Code is not formatted properly"
+          gofmt -s -l .
+          exit 1
+        fi
+
+    - name: Run go vet
+      run: go vet ./...
+
+    - name: Run golangci-lint
+      uses: golangci/golangci-lint-action@v3
+      with:
+        version: latest
+        args: --timeout=10m --verbose
+
+    - name: Run gosec security scanner
+      uses: securecodewarrior/github-action-gosec@master
+      with:
+        args: '-fmt sarif -out gosec.sarif ./...'
+
+    - name: Upload gosec results
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: gosec.sarif
+
+    - name: Run staticcheck
+      uses: dominikh/staticcheck-action@v1
+      with:
+        version: "2023.1.6"
+        install-go: false
+
+    - name: Check for TODO/FIXME comments
+      run: |
+        TODO_COUNT=$(grep -r "TODO\|FIXME" --include="*.go" . | wc -l)
+        if [ $TODO_COUNT -gt 0 ]; then
+          echo "Found $TODO_COUNT TODO/FIXME comments:"
+          grep -r "TODO\|FIXME" --include="*.go" .
+          echo "Please address these before merging"
+          exit 1
+        fi
+
+    - name: Check for hardcoded secrets
+      uses: trufflesecurity/trufflehog@main
+      with:
+        path: ./
+        base: main
+        head: HEAD
+
+    - name: Check license headers
+      run: |
+        MISSING_LICENSE=$(find . -name "*.go" -not -path "./vendor/*" -exec grep -L "MIT License" {} \; | wc -l)
+        if [ $MISSING_LICENSE -gt 0 ]; then
+          echo "Found $MISSING_LICENSE files without license headers"
+          find . -name "*.go" -not -path "./vendor/*" -exec grep -L "MIT License" {} \;
+          exit 1
+        fi
+
+    - name: Check for unused dependencies
+      run: |
+        go mod tidy
+        if [ -n "$(git status --porcelain go.mod go.sum)" ]; then
+          echo "Unused dependencies found"
+          git diff go.mod go.sum
+          exit 1
+        fi
+
+    - name: Run complexity analysis
+      run: |
+        go install github.com/fzipp/gocyclo/cmd/gocyclo@latest
+        gocyclo -over 15 .
+        if [ $? -ne 0 ]; then
+          echo "Functions with cyclomatic complexity > 15 found"
+          exit 1
+        fi
+
+    - name: Run duplication detection
+      run: |
+        go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+        golangci-lint run --enable=dupl
+
+  documentation:
+    name: Documentation Checks
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Check README exists
+      run: |
+        if [ ! -f README.md ]; then
+          echo "README.md is missing"
+          exit 1
+        fi
+
+    - name: Check documentation coverage
+      run: |
+        # Install godoc
+        go install golang.org/x/tools/cmd/godoc@latest
+        
+        # Check if all public functions have comments
+        go install github.com/divan/depscheck@latest
+        depscheck ./...
+
+    - name: Check example files
+      run: |
+        if [ ! -f .env.example ]; then
+          echo ".env.example is missing"
+          exit 1
+        fi
+
+    - name: Validate markdown files
+      uses: gaurav-nelson/github-action-markdown-link-check@v1
+      with:
+        use-quiet-mode: 'yes'
+        use-verbose-mode: 'yes'
+
+    - name: Check spelling
+      uses: streetsidesoftware/cspell-action@v2
+      with:
+        files: '**/*.{md,txt,yml,yaml}'
+        config: '.cspell.json'
+
+  dependency-check:
+    name: Dependency Analysis
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: List dependencies
+      run: |
+        go list -m all | tee dependencies.txt
+
+    - name: Check for outdated dependencies
+      run: |
+        go install github.com/oligot/go-mod-upgrade@latest
+        go-mod-upgrade
+
+    - name: Check license compatibility
+      run: |
+        go install github.com/fossas/fossa-cli@latest
+        fossa analyze
+
+    - name: Generate dependency graph
+      run: |
+        go install github.com/nikolaydubina/go-mod-graph-chart@latest
+        go list -m all | go-mod-graph-chart | dot -Tsvg -o dependency-graph.svg
+
+    - name: Upload dependency graph
+      uses: actions/upload-artifact@v3
+      with:
+        name: dependency-graph
+        path: dependency-graph.svg
+
+    - name: Check for vulnerable dependencies
+      uses: securecodewarrior/github-action-gosec@master
+      with:
+        args: '-deps ./...'
+
+  performance-analysis:
+    name: Performance Analysis
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: Run benchmarks
+      run: |
+        go test -bench=. -benchmem -count=3 ./... | tee benchmark.txt
+
+    - name: Compare with previous benchmarks
+      uses: benchmark-action/github-action-benchmark@v1
+      if: github.event_name == 'pull_request'
+      with:
+        tool: 'go'
+        output-file-path: benchmark.txt
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        auto-push: false
+        comment-on-alert: true
+        alert-threshold: '150%'
+        fail-on-alert: true
+
+    - name: Profile memory usage
+      run: |
+        go test -memprofile=mem.prof -bench=. ./...
+        go tool pprof -text mem.prof | head -20
+
+    - name: Profile CPU usage
+      run: |
+        go test -cpuprofile=cpu.prof -bench=. ./...
+        go tool pprof -text cpu.prof | head -20
+
+    - name: Upload profiling results
+      uses: actions/upload-artifact@v3
+      with:
+        name: profiling-results
+        path: |
+          mem.prof
+          cpu.prof
+          benchmark.txt

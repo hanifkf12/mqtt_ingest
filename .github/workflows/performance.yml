@@ -1,0 +1,249 @@
+name: Performance Testing
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Run performance tests daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    name: Benchmark Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: Run benchmarks
+      run: |
+        go test -bench=. -benchmem -count=3 ./... | tee benchmark.txt
+
+    - name: Process benchmark results
+      uses: benchmark-action/github-action-benchmark@v1
+      with:
+        tool: 'go'
+        output-file-path: benchmark.txt
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        auto-push: true
+        comment-on-alert: true
+        alert-threshold: '200%'
+        fail-on-alert: true
+
+    - name: Upload benchmark artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: benchmark-results
+        path: benchmark.txt
+
+  memory-profiling:
+    name: Memory Profiling
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: Run memory profiling
+      run: |
+        go test -memprofile=mem.prof -bench=. ./...
+        go tool pprof -text mem.prof > memory-profile.txt
+
+    - name: Analyze memory profile
+      run: |
+        echo "Memory Profile Analysis:" >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY
+        head -20 memory-profile.txt >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY
+
+    - name: Upload memory profile
+      uses: actions/upload-artifact@v3
+      with:
+        name: memory-profile
+        path: |
+          mem.prof
+          memory-profile.txt
+
+  load-testing:
+    name: Load Testing
+    runs-on: ubuntu-latest
+    
+    services:
+      timescaledb:
+        image: timescale/timescaledb:latest-pg15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: load_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      mosquitto:
+        image: eclipse-mosquitto:latest
+        ports:
+          - 1883:1883
+        options: >-
+          --health-cmd "mosquitto_pub -h localhost -t test -m 'health'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: Build application
+      run: |
+        go build -o mqtt-ingest ./main.go
+
+    - name: Start application
+      run: |
+        ./mqtt-ingest start &
+        sleep 10
+      env:
+        DATABASE_HOST: localhost
+        DATABASE_PORT: 5432
+        DATABASE_USER: postgres
+        DATABASE_PASSWORD: postgres
+        DATABASE_DBNAME: load_test
+        DATABASE_SSLMODE: disable
+        MQTT_BROKER: tcp://localhost:1883
+
+    - name: Install k6
+      run: |
+        sudo gpg -k
+        sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+        echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+        sudo apt-get update
+        sudo apt-get install k6
+
+    - name: Run k6 load test
+      run: |
+        mkdir -p tests/load
+        cat > tests/load/mqtt-test.js << 'EOF'
+        import http from 'k6/http';
+        import { check, sleep } from 'k6';
+        import { Rate } from 'k6/metrics';
+
+        let errorRate = new Rate('errors');
+
+        export let options = {
+          stages: [
+            { duration: '2m', target: 100 }, // Ramp up to 100 users
+            { duration: '5m', target: 100 }, // Stay at 100 users
+            { duration: '2m', target: 200 }, // Ramp up to 200 users
+            { duration: '5m', target: 200 }, // Stay at 200 users
+            { duration: '2m', target: 0 },   // Ramp down
+          ],
+          thresholds: {
+            http_req_duration: ['p(95)<500'], // 95% of requests under 500ms
+            http_req_failed: ['rate<0.1'],    // Error rate under 10%
+            errors: ['rate<0.1'],
+          },
+        };
+
+        export default function () {
+          // Simulate MQTT message ingestion
+          let payload = JSON.stringify({
+            device_id: `device-${__VU}`,
+            sensor_type: 'temperature',
+            value: Math.random() * 50,
+            unit: 'celsius',
+            timestamp: new Date().toISOString(),
+          });
+
+          let response = http.post('http://localhost:8080/api/v1/sensors/data', payload, {
+            headers: {
+              'Content-Type': 'application/json',
+            },
+          });
+
+          let success = check(response, {
+            'status is 200': (r) => r.status === 200,
+            'response time < 500ms': (r) => r.timings.duration < 500,
+          });
+
+          errorRate.add(!success);
+
+          sleep(1);
+        }
+        EOF
+
+        k6 run --out json=results.json tests/load/mqtt-test.js
+
+    - name: Process load test results
+      run: |
+        echo "Load Test Results:" >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY
+        cat results.json | jq '.metrics | keys[]' | head -10 >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY
+
+    - name: Upload load test results
+      uses: actions/upload-artifact@v3
+      with:
+        name: load-test-results
+        path: |
+          results.json
+          tests/load/
+
+    - name: Cleanup
+      if: always()
+      run: |
+        pkill -f mqtt-ingest || true
+
+  stress-testing:
+    name: Stress Testing
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.21'
+
+    - name: Build application
+      run: |
+        go build -race -o mqtt-ingest ./main.go
+
+    - name: Run stress test
+      run: |
+        # Stress test with high concurrency
+        go test -stress -stress.pattern=. -cpu=1,2,4 -timeout=30m ./...
+
+    - name: Race condition test
+      run: |
+        go test -race -short ./...
+
+    - name: Upload stress test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: stress-test-results
+        path: stress-test.log
